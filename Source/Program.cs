@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -355,6 +356,56 @@ internal sealed class ProfileData
 internal sealed class ProfilesFile
 {
     public List<ProfileData> Profiles { get; set; } = new();
+}
+
+internal sealed class SharedProfileFile
+{
+    public string Format { get; set; } = "CrosshairOverlayProfile";
+    public int FormatVersion { get; set; } = 1;
+    public ProfileData? Profile { get; set; }
+}
+
+internal static class ProfileShareCodec
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    public static string Serialize(ProfileData profile)
+    {
+        return JsonSerializer.Serialize(new SharedProfileFile { Profile = profile.Copy(profile.Name) }, JsonOptions);
+    }
+
+    public static ProfileData? Deserialize(string json, out string? error)
+    {
+        error = null;
+        try
+        {
+            var file = JsonSerializer.Deserialize<SharedProfileFile>(json, JsonOptions);
+            if (file == null || !string.Equals(file.Format, "CrosshairOverlayProfile", StringComparison.Ordinal) ||
+                file.FormatVersion != 1 || file.Profile == null)
+            {
+                error = "invalid-format";
+                return null;
+            }
+            var profile = file.Profile;
+            profile.Normalize();
+            if (string.IsNullOrWhiteSpace(profile.Name)) profile.Name = "Imported profile";
+            return profile;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return null;
+        }
+    }
 }
 
 internal static class ColorUtil
@@ -2556,6 +2607,12 @@ internal sealed class MainWindow : Window
         public TextBlock HintText = null!;
     }
 
+    private enum UpdateCheckState
+    {
+        Idle, Checking, UpToDate, Available, NewerLocal, NoReleases, RateLimited,
+        CheckError, Downloading, Verifying, ReadyToRestart, DownloadError
+    }
+
     private static readonly HotkeyAction[] AllHotkeys =
     {
         HotkeyAction.ToggleOverlay, HotkeyAction.ToggleSettings, HotkeyAction.Exit
@@ -2565,7 +2622,7 @@ internal sealed class MainWindow : Window
     private const string GitHubRepo = "CrosshairOverlay";
     private const string LatestReleaseApiUrl = "https://api.github.com/repos/iesed/CrosshairOverlay/releases/latest";
     private const string ReleasesPageUrl = "https://github.com/iesed/CrosshairOverlay/releases/latest";
-    private static readonly Version CurrentAppVersion = NormalizeVersion(Assembly.GetExecutingAssembly().GetName().Version ?? new Version(1, 3, 0));
+    private static readonly Version CurrentAppVersion = NormalizeVersion(Assembly.GetExecutingAssembly().GetName().Version ?? new Version(1, 4, 0));
     private static readonly string CurrentAppVersionText = $"{CurrentAppVersion.Major}.{CurrentAppVersion.Minor}.{CurrentAppVersion.Build}";
     private static readonly HttpClient UpdateHttpClient = CreateUpdateHttpClient();
 
@@ -2637,10 +2694,17 @@ internal sealed class MainWindow : Window
     private TextBlock? _centerInfo;
     private TextBlock? _shortcutStatus;
     private Button? _updateCheckButton;
+    private Button? _updateInstallButton;
     private Button? _updateActionButton;
     private TextBlock? _updateStatus;
-    private string? _updateActionUrl;
-    private bool _updateChecking;
+    private UpdateCheckState _updateState = UpdateCheckState.Idle;
+    private string? _updateErrorMessage;
+    private string? _latestVersionText;
+    private string? _latestReleaseUrl;
+    private string? _latestDownloadUrl;
+    private string? _latestDigest;
+    private long _latestSize;
+    private bool _updateBusy;
 
     public MainWindow()
     {
@@ -2725,6 +2789,7 @@ internal sealed class MainWindow : Window
         ApplyOverlayVisibility();
         RefreshLayout();
         Dispatcher.BeginInvoke(new Action(ShowStartupNotices), DispatcherPriority.ApplicationIdle);
+        _ = CheckForUpdatesAsync();
     }
 
     private IntPtr MainWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -2796,9 +2861,9 @@ internal sealed class MainWindow : Window
             _centerInfo = null;
             _shortcutStatus = null;
             _updateCheckButton = null;
+            _updateInstallButton = null;
             _updateActionButton = null;
             _updateStatus = null;
-            _updateActionUrl = null;
             _dotSwitch = null;
             _dotThicknessRow = null;
             _pages.Clear();
@@ -2941,7 +3006,7 @@ internal sealed class MainWindow : Window
 
         var brandText = Ui.VStack(1,
             Ui.Text("Crosshair Overlay", 15.5, Theme.Text, FontWeights.SemiBold),
-            Ui.Text("v1.3 · Windows", 11, Theme.Dim));
+            Ui.Text("v1.4 · Windows", 11, Theme.Dim));
         var brand = Ui.HStack(10, logo, brandText);
 
         _navCrosshair = new RadioButton
@@ -3313,6 +3378,8 @@ internal sealed class MainWindow : Window
         var newBtn = Ui.Button(L("Создать", "New"), "SecondaryButton");
         _renameProfileBtn = Ui.Button(L("Переименовать", "Rename"), "SecondaryButton");
         _deleteProfileBtn = Ui.Button(L("Удалить", "Delete"), "DangerButton");
+        var shareBtn = Ui.Button(L("Поделиться", "Share"), "SecondaryButton");
+        var importBtn = Ui.Button(L("Загрузить из файла…", "Import from file…"), "SecondaryButton");
         var buttons = new WrapPanel { Margin = new Thickness(0, 0, -8, -8) };
         void AddButton(Button b)
         {
@@ -3324,11 +3391,15 @@ internal sealed class MainWindow : Window
         AddButton(newBtn);
         AddButton(_renameProfileBtn);
         AddButton(_deleteProfileBtn);
+        AddButton(shareBtn);
+        AddButton(importBtn);
         _saveProfileBtn.Click += (_, _) => SaveActiveProfile();
         _loadProfileBtn.Click += (_, _) => LoadSelectedProfile();
         newBtn.Click += (_, _) => CreateProfile();
         _renameProfileBtn.Click += (_, _) => RenameSelectedProfile();
         _deleteProfileBtn.Click += (_, _) => DeleteSelectedProfile();
+        shareBtn.Click += (_, _) => ShareActiveProfile();
+        importBtn.Click += (_, _) => ImportSharedProfile();
 
         _profileStatus = Ui.Text("", 12, Theme.Success, null, true);
         _profileStatus.Margin = new Thickness(0, 6, 0, 0);
@@ -3503,6 +3574,112 @@ internal sealed class MainWindow : Window
         BuildUi();
         ShowProfileStatus(L("Профиль удалён", "Profile deleted"));
         QueueSave();
+    }
+
+    private void ShareActiveProfile()
+    {
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = L("Поделиться профилем", "Share profile"),
+            FileName = SafeProfileFileName(_active.Name),
+            DefaultExt = ".json",
+            Filter = L("Профиль Crosshair Overlay (*.json)|*.json|Все файлы (*.*)|*.*",
+                "Crosshair Overlay profile (*.json)|*.json|All files (*.*)|*.*"),
+            AddExtension = true,
+            OverwritePrompt = true,
+            InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        try
+        {
+            File.WriteAllText(dialog.FileName, ProfileShareCodec.Serialize(_active), new UTF8Encoding(false));
+            ShowProfileStatus(string.Format(L("Профиль сохранён в файл: {0}", "Profile saved to file: {0}"), dialog.FileName));
+        }
+        catch (Exception ex)
+        {
+            Dialogs.Alert(this, L("Ошибка сохранения профиля", "Profile save error"),
+                L("Не удалось сохранить профиль в файл.\n\n", "Could not save the profile to the file.\n\n") + ex.Message,
+                L("ОК", "OK"));
+        }
+    }
+
+    private void ImportSharedProfile()
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = L("Загрузить профиль из файла", "Import profile from file"),
+            Filter = L("Профиль Crosshair Overlay (*.json)|*.json|Все файлы (*.*)|*.*",
+                "Crosshair Overlay profile (*.json)|*.json|All files (*.*)|*.*"),
+            CheckFileExists = true,
+            Multiselect = false,
+            InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        try
+        {
+            var info = new FileInfo(dialog.FileName);
+            if (info.Length > 1024 * 1024)
+            {
+                Dialogs.Alert(this, L("Профиль не загружен", "Profile not imported"),
+                    L("Файл слишком большой для профиля прицела (максимум 1 МБ).",
+                      "The file is too large to be a crosshair profile (1 MB maximum)."), L("ОК", "OK"));
+                return;
+            }
+            var imported = ProfileShareCodec.Deserialize(File.ReadAllText(dialog.FileName, Encoding.UTF8), out string? error);
+            if (imported == null)
+            {
+                string message = error == "invalid-format"
+                    ? L("Файл не является профилем Crosshair Overlay (ожидается формат CrosshairOverlayProfile, версия 1).",
+                        "The file is not a Crosshair Overlay profile (format CrosshairOverlayProfile, version 1 expected).")
+                    : L("Не удалось прочитать профиль: ", "Could not read the profile: ") + error;
+                Dialogs.Alert(this, L("Профиль не загружен", "Profile not imported"), message, L("ОК", "OK"));
+                return;
+            }
+            imported.Name = MakeUniqueProfileName(imported.Name);
+            _profiles.Add(imported);
+            _active = imported;
+            _settings.ActiveProfile = imported.Name;
+            _selectedProfile = imported.Name;
+            UpdateCrosshairViews();
+            BuildUi();
+            ShowProfileStatus(string.Format(L("Профиль загружен из файла: {0}", "Profile imported as: {0}"), imported.Name));
+            QueueSave();
+        }
+        catch (Exception ex)
+        {
+            Dialogs.Alert(this, L("Профиль не загружен", "Profile not imported"),
+                L("Не удалось загрузить профиль из файла.\n\n", "Could not import the profile from the file.\n\n") + ex.Message,
+                L("ОК", "OK"));
+        }
+    }
+
+    private string MakeUniqueProfileName(string baseName)
+    {
+        string root = (baseName ?? "").Trim();
+        if (root.Length == 0) root = L("Импортированный профиль", "Imported profile");
+        if (root.Length > 40) root = root[..40].Trim();
+        string candidate = root;
+        int suffixNumber = 2;
+        while (_profiles.Any(p => string.Equals(p.Name, candidate, StringComparison.OrdinalIgnoreCase)))
+        {
+            string suffix = " (" + suffixNumber++ + ")";
+            string prefix = root.Length + suffix.Length > 40 ? root[..(40 - suffix.Length)].TrimEnd() : root;
+            candidate = prefix + suffix;
+        }
+        return candidate;
+    }
+
+    private static string SafeProfileFileName(string name)
+    {
+        string value = (name ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(value)) value = "profile";
+        char[] invalid = Path.GetInvalidFileNameChars();
+        char[] chars = value.Select(ch => invalid.Contains(ch) || char.IsControl(ch) ? '_' : ch).ToArray();
+        string safe = new string(chars).Trim().TrimEnd('.');
+        if (safe.Length == 0) safe = "profile";
+        if (safe.Length > 48) safe = safe[..48].Trim().TrimEnd('.');
+        if (safe.Length == 0) safe = "profile";
+        return "CrosshairOverlay-profile-" + safe + ".json";
     }
 
     private Border BuildHotkeyNoteCard()
@@ -3972,8 +4149,8 @@ internal sealed class MainWindow : Window
     private Border BuildUpdatesCard()
     {
         var desc = Ui.Text(L(
-            "Проверяет последний опубликованный релиз на GitHub. Ничего не скачивает и не устанавливает автоматически.",
-            "Checks the latest published GitHub release. Nothing is downloaded or installed automatically."), 12.5, Theme.Muted, null, true);
+            "Проверяет последний опубликованный релиз на GitHub при запуске и по кнопке. Новую версию можно скачать вручную или установить автоматически.",
+            "Checks the latest published GitHub release at startup and on demand. A new version can be downloaded manually or installed automatically."), 12.5, Theme.Muted, null, true);
         desc.Margin = new Thickness(0, 4, 0, 0);
         desc.LineHeight = 18;
         var current = Ui.Text(string.Format(L("Текущая версия: {0}", "Current version: {0}"), CurrentAppVersionText), 12.5, Theme.Muted);
@@ -3981,55 +4158,137 @@ internal sealed class MainWindow : Window
         _updateCheckButton = Ui.Button(L("Проверить обновления", "Check for updates"), "SecondaryButton");
         _updateCheckButton.Margin = new Thickness(0, 12, 10, 0);
         _updateCheckButton.Click += async (_, _) => await CheckForUpdatesAsync();
-        _updateActionButton = Ui.Button(L("Открыть релиз", "Open release"), "PrimaryButton");
+        _updateInstallButton = Ui.Button(L("Обновить", "Update now"), "PrimaryButton");
+        _updateInstallButton.Margin = new Thickness(0, 12, 10, 0);
+        _updateInstallButton.Visibility = Visibility.Collapsed;
+        _updateInstallButton.Click += async (_, _) => await BeginAutoUpdateAsync();
+        _updateActionButton = Ui.Button(L("Открыть релиз", "Open release"), "SecondaryButton");
         _updateActionButton.Margin = new Thickness(0, 12, 0, 0);
         _updateActionButton.Visibility = Visibility.Collapsed;
         _updateActionButton.Click += (_, _) => OpenUpdateRelease();
         var buttons = new StackPanel { Orientation = Orientation.Horizontal };
         buttons.Children.Add(_updateCheckButton);
+        buttons.Children.Add(_updateInstallButton);
         buttons.Children.Add(_updateActionButton);
-        _updateStatus = Ui.Text(L("Проверка ещё не выполнялась.", "Not checked yet."), 12.5, Theme.Muted, null, true);
+        _updateStatus = Ui.Text("", 12.5, Theme.Muted, null, true);
         _updateStatus.Margin = new Thickness(0, 10, 0, 0);
         _updateStatus.LineHeight = 18;
+        ApplyUpdateView();
         return Ui.Card(Ui.VStack(0, CardTitle(L("Обновления", "Updates")), desc, current, buttons, _updateStatus));
     }
 
-    private void SetUpdateStatus(string text, Brush color)
+    private void ApplyUpdateView()
     {
         if (_updateStatus == null) return;
+        bool busy = _updateBusy;
+        bool actions = _updateState is UpdateCheckState.Available or UpdateCheckState.DownloadError;
+        bool canAutoInstall = actions && !string.IsNullOrEmpty(_latestDownloadUrl) && !string.IsNullOrEmpty(_latestDigest);
+        if (_updateCheckButton != null)
+        {
+            _updateCheckButton.IsEnabled = !busy;
+            _updateCheckButton.Content = _updateState == UpdateCheckState.Checking
+                ? L("Проверка…", "Checking…") : L("Проверить обновления", "Check for updates");
+        }
+        if (_updateInstallButton != null)
+        {
+            _updateInstallButton.IsEnabled = !busy;
+            _updateInstallButton.Visibility = canAutoInstall && !busy ? Visibility.Visible : Visibility.Collapsed;
+            _updateInstallButton.Content = _updateState switch
+            {
+                UpdateCheckState.Downloading => L("Скачивание…", "Downloading…"),
+                UpdateCheckState.Verifying => L("Проверка файла…", "Verifying…"),
+                _ => L("Обновить", "Update now")
+            };
+        }
+        if (_updateActionButton != null)
+        {
+            _updateActionButton.IsEnabled = !busy;
+            _updateActionButton.Visibility = actions && !busy ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        string text;
+        Brush color = Theme.Muted;
+        switch (_updateState)
+        {
+            case UpdateCheckState.Checking:
+                text = L("Проверяем GitHub…", "Checking GitHub…");
+                break;
+            case UpdateCheckState.UpToDate:
+                text = string.Format(L("Установлена последняя версия: {0}.", "You have the latest version installed: {0}."), CurrentAppVersionText);
+                color = Theme.Success;
+                break;
+            case UpdateCheckState.Available:
+                text = string.Format(L("Доступна новая версия {0} (установлена {1}).", "A new version {0} is available (installed: {1})."),
+                    _latestVersionText ?? "?", CurrentAppVersionText);
+                color = Theme.Success;
+                break;
+            case UpdateCheckState.NewerLocal:
+                text = string.Format(L("Установлена версия {0}; на GitHub опубликована {1}.", "Installed version is {0}; GitHub has {1} published."),
+                    CurrentAppVersionText, _latestVersionText ?? "?");
+                break;
+            case UpdateCheckState.NoReleases:
+                text = L("На GitHub пока нет опубликованных релизов.", "No published releases were found on GitHub.");
+                color = Theme.Warn;
+                break;
+            case UpdateCheckState.RateLimited:
+                text = L("GitHub временно ограничил запросы. Попробуйте позже.", "GitHub temporarily rate-limited requests. Try again later.");
+                color = Theme.Warn;
+                break;
+            case UpdateCheckState.CheckError:
+                text = L("Не удалось проверить обновления: ", "Could not check for updates: ") + (_updateErrorMessage ?? "");
+                color = Theme.Danger;
+                break;
+            case UpdateCheckState.Downloading:
+                text = string.Format(L("Скачивание обновления {0}…", "Downloading update {0}…"), _latestVersionText ?? "");
+                break;
+            case UpdateCheckState.Verifying:
+                text = L("Проверка контрольной суммы скачанного файла…", "Verifying the downloaded file checksum…");
+                break;
+            case UpdateCheckState.ReadyToRestart:
+                text = L("Обновление готово. Перезапуск приложения…", "The update is ready. Restarting the app…");
+                color = Theme.Success;
+                break;
+            case UpdateCheckState.DownloadError:
+                text = L("Не удалось скачать или установить обновление: ", "Could not download or install the update: ") + (_updateErrorMessage ?? "");
+                color = Theme.Danger;
+                break;
+            default:
+                text = L("Проверка ещё не выполнялась.", "Not checked yet.");
+                break;
+        }
         _updateStatus.Text = text;
         _updateStatus.Foreground = color;
     }
 
     private async Task CheckForUpdatesAsync()
     {
-        if (_updateChecking) return;
-        _updateChecking = true;
-        if (_updateCheckButton != null)
-        {
-            _updateCheckButton.IsEnabled = false;
-            _updateCheckButton.Content = L("Проверка…", "Checking…");
-        }
-        if (_updateActionButton != null) _updateActionButton.Visibility = Visibility.Collapsed;
-        _updateActionUrl = null;
-        SetUpdateStatus(L("Проверяем GitHub…", "Checking GitHub…"), Theme.Muted);
+        if (_updateBusy) return;
+        _updateBusy = true;
+        _updateState = UpdateCheckState.Checking;
+        _updateErrorMessage = null;
+        _latestVersionText = null;
+        _latestReleaseUrl = null;
+        _latestDownloadUrl = null;
+        _latestDigest = null;
+        _latestSize = 0;
+        ApplyUpdateView();
         try
         {
             using var response = await UpdateHttpClient.GetAsync(LatestReleaseApiUrl);
             if (response.StatusCode == HttpStatusCode.NotFound)
             {
-                SetUpdateStatus(L("На GitHub пока нет опубликованных релизов.", "No published releases were found on GitHub."), Theme.Warn);
+                _updateState = UpdateCheckState.NoReleases;
                 return;
             }
             if (response.StatusCode == HttpStatusCode.Forbidden || response.StatusCode == HttpStatusCode.TooManyRequests)
             {
-                SetUpdateStatus(L("GitHub временно ограничил запросы. Попробуйте позже.", "GitHub temporarily rate-limited requests. Try again later."), Theme.Warn);
+                _updateState = UpdateCheckState.RateLimited;
                 return;
             }
             if (!response.IsSuccessStatusCode)
             {
-                SetUpdateStatus(string.Format(L("Не удалось проверить обновления: GitHub вернул HTTP {0}.",
-                    "Could not check for updates: GitHub returned HTTP {0}."), (int)response.StatusCode), Theme.Danger);
+                _updateErrorMessage = string.Format(L("GitHub вернул HTTP {0}.", "GitHub returned HTTP {0}."), (int)response.StatusCode);
+                _updateState = UpdateCheckState.CheckError;
                 return;
             }
             string json = await response.Content.ReadAsStringAsync();
@@ -4040,57 +4299,213 @@ internal sealed class MainWindow : Window
             Version? latest = ParseReleaseVersion(tag);
             if (latest == null)
             {
-                SetUpdateStatus(string.Format(L("Не удалось разобрать версию релиза «{0}».", "Could not parse the release version “{0}”."), tag), Theme.Danger);
+                _updateErrorMessage = string.Format(L("не удалось разобрать версию релиза «{0}».", "could not parse the release version “{0}”."), tag);
+                _updateState = UpdateCheckState.CheckError;
                 return;
             }
-            string latestText = $"{latest.Major}.{latest.Minor}.{latest.Build}";
-            if (latest > CurrentAppVersion)
+            _latestVersionText = $"{latest.Major}.{latest.Minor}.{latest.Build}";
+            _latestReleaseUrl = IsAllowedReleaseUrl(releaseUrl) ? releaseUrl : ReleasesPageUrl;
+            if (root.TryGetProperty("assets", out var assetsElement) && assetsElement.ValueKind == JsonValueKind.Array)
             {
-                _updateActionUrl = IsAllowedReleaseUrl(releaseUrl) ? releaseUrl : ReleasesPageUrl;
-                SetUpdateStatus(string.Format(L("Доступна новая версия {0} (установлена {1}).",
-                    "A new version {0} is available (installed: {1})."), latestText, CurrentAppVersionText), Theme.Success);
-                if (_updateActionButton != null) _updateActionButton.Visibility = Visibility.Visible;
+                foreach (var asset in assetsElement.EnumerateArray())
+                {
+                    string name = asset.TryGetProperty("name", out var assetName) ? (assetName.GetString() ?? "") : "";
+                    if (!name.Equals("CrosshairOverlay.exe", StringComparison.OrdinalIgnoreCase)) continue;
+                    string url = asset.TryGetProperty("browser_download_url", out var assetUrl) ? (assetUrl.GetString() ?? "") : "";
+                    if (!IsAllowedReleaseUrl(url)) continue;
+                    _latestDownloadUrl = url;
+                    if (asset.TryGetProperty("size", out var sizeElement) && sizeElement.TryGetInt64(out long size)) _latestSize = size;
+                    string digest = asset.TryGetProperty("digest", out var digestElement) ? (digestElement.GetString() ?? "").Trim() : "";
+                    if (digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) && digest.Length == 7 + 64 && digest[7..].All(Uri.IsHexDigit))
+                        _latestDigest = digest;
+                    break;
+                }
             }
-            else if (latest == CurrentAppVersion)
-            {
-                SetUpdateStatus(string.Format(L("Установлена последняя версия: {0}.", "You have the latest version installed: {0}."), CurrentAppVersionText), Theme.Success);
-            }
-            else
-            {
-                SetUpdateStatus(string.Format(L("Установлена версия {0}; на GitHub опубликована {1}.",
-                    "Installed version is {0}; GitHub has {1} published."), CurrentAppVersionText, latestText), Theme.Muted);
-            }
+            if (latest > CurrentAppVersion) _updateState = UpdateCheckState.Available;
+            else if (latest == CurrentAppVersion) _updateState = UpdateCheckState.UpToDate;
+            else _updateState = UpdateCheckState.NewerLocal;
         }
         catch (TaskCanceledException)
         {
-            SetUpdateStatus(L("Не удалось проверить обновления: GitHub не ответил вовремя.",
-                "Could not check for updates: GitHub did not respond in time."), Theme.Danger);
-        }
-        catch (HttpRequestException ex)
-        {
-            SetUpdateStatus(L("Не удалось проверить обновления: ", "Could not check for updates: ") + ex.Message, Theme.Danger);
+            _updateErrorMessage = L("GitHub не ответил вовремя.", "GitHub did not respond in time.");
+            _updateState = UpdateCheckState.CheckError;
         }
         catch (Exception ex)
         {
-            SetUpdateStatus(L("Не удалось проверить обновления: ", "Could not check for updates: ") + ex.Message, Theme.Danger);
+            _updateErrorMessage = ex.Message;
+            _updateState = UpdateCheckState.CheckError;
         }
         finally
         {
-            _updateChecking = false;
-            if (_updateCheckButton != null)
+            _updateBusy = false;
+            ApplyUpdateView();
+        }
+    }
+
+    private static string GetUpdateTargetExecutable()
+    {
+        string candidate = Path.Combine(AppContext.BaseDirectory, "CrosshairOverlay.exe");
+        string process = Environment.ProcessPath ?? "";
+        if (string.Equals(Path.GetFileName(process), "CrosshairOverlay.exe", StringComparison.OrdinalIgnoreCase)) return process;
+        return File.Exists(candidate) ? candidate : process;
+    }
+
+    private async Task BeginAutoUpdateAsync()
+    {
+        if (_updateBusy) return;
+        if (_updateState != UpdateCheckState.Available && _updateState != UpdateCheckState.DownloadError) return;
+        if (string.IsNullOrEmpty(_latestDownloadUrl) || !IsAllowedReleaseUrl(_latestDownloadUrl) || string.IsNullOrEmpty(_latestDigest))
+        {
+            _updateState = UpdateCheckState.DownloadError;
+            _updateErrorMessage = L("для этого релиза недоступен автоматический файл обновления. Скачайте его вручную со страницы релиза.",
+                "an automatic update file is not available for this release. Download it manually from the release page.");
+            ApplyUpdateView();
+            return;
+        }
+        string targetExe = GetUpdateTargetExecutable();
+        string targetDir = Path.GetDirectoryName(targetExe) ?? "";
+        if (string.IsNullOrEmpty(targetDir) || !File.Exists(targetExe))
+        {
+            _updateState = UpdateCheckState.DownloadError;
+            _updateErrorMessage = L("не найден текущий исполняемый файл приложения.", "the current application executable was not found.");
+            ApplyUpdateView();
+            return;
+        }
+        try
+        {
+            string probe = Path.Combine(targetDir, ".crosshairoverlay-update-" + Guid.NewGuid().ToString("N") + ".tmp");
+            using (File.Create(probe)) { }
+            File.Delete(probe);
+        }
+        catch (Exception ex)
+        {
+            _updateState = UpdateCheckState.DownloadError;
+            _updateErrorMessage = L("нет прав на запись в папку с приложением. Скачайте обновление вручную со страницы релиза. ",
+                "no write access to the application folder. Download the update manually from the release page. ") + ex.Message;
+            ApplyUpdateView();
+            return;
+        }
+
+        _updateBusy = true;
+        _updateState = UpdateCheckState.Downloading;
+        _updateErrorMessage = null;
+        ApplyUpdateView();
+        string tempDir = Path.Combine(Path.GetTempPath(), "CrosshairOverlay");
+        string tempDownload = Path.Combine(tempDir, "CrosshairOverlay-update-" + Guid.NewGuid().ToString("N") + ".download");
+        string tempExe = Path.Combine(tempDir, "CrosshairOverlay-update-" + Guid.NewGuid().ToString("N") + ".exe");
+        bool exitingForUpdate = false;
+        try
+        {
+            Directory.CreateDirectory(tempDir);
+            using (var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2)))
+            using (var response = await UpdateHttpClient.GetAsync(_latestDownloadUrl, HttpCompletionOption.ResponseHeadersRead, timeout.Token))
             {
-                _updateCheckButton.IsEnabled = true;
-                _updateCheckButton.Content = L("Проверить обновления", "Check for updates");
+                if (!response.IsSuccessStatusCode)
+                    throw new InvalidOperationException(string.Format(L("GitHub вернул HTTP {0}.", "GitHub returned HTTP {0}."), (int)response.StatusCode));
+                long? contentLength = response.Content.Headers.ContentLength;
+                if (contentLength.HasValue && _latestSize > 0 && contentLength.Value != _latestSize)
+                    throw new InvalidOperationException(L("размер файла не совпадает с данными релиза.", "the file size does not match the release data."));
+                using var input = await response.Content.ReadAsStreamAsync(timeout.Token);
+                using var output = new FileStream(tempDownload, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                await input.CopyToAsync(output, timeout.Token);
+            }
+            _updateState = UpdateCheckState.Verifying;
+            ApplyUpdateView();
+            var fileInfo = new FileInfo(tempDownload);
+            if (_latestSize > 0 && fileInfo.Length != _latestSize)
+                throw new InvalidOperationException(L("размер скачанного файла не совпадает с данными релиза.", "the downloaded file size does not match the release data."));
+            if (fileInfo.Length < 10 * 1024 * 1024)
+                throw new InvalidOperationException(L("скачанный файл слишком мал и не похож на приложение.", "the downloaded file is too small to be the application."));
+            string expectedHash = _latestDigest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) ? _latestDigest[7..] : _latestDigest;
+            string actualHash;
+            using (var sha = SHA256.Create())
+            using (var stream = File.OpenRead(tempDownload))
+                actualHash = Convert.ToHexString(await sha.ComputeHashAsync(stream));
+            if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException(L("контрольная сумма скачанного файла не совпадает с релизом. Обновление отменено.",
+                    "the downloaded file checksum does not match the release. Update cancelled."));
+            using (var stream = File.OpenRead(tempDownload))
+            {
+                int b1 = stream.ReadByte(), b2 = stream.ReadByte();
+                if (b1 != 'M' || b2 != 'Z') throw new InvalidOperationException(L("скачанный файл не является EXE.", "the downloaded file is not an EXE."));
+            }
+            File.Move(tempDownload, tempExe, true);
+
+            string scriptPath = Path.Combine(tempDir, "apply-update.ps1");
+            string helperScript = string.Join("\r\n", new[]
+            {
+                "param([int]$ProcessId,[string]$Source,[string]$Target)",
+                "$ErrorActionPreference = 'SilentlyContinue'",
+                "for ($i = 0; $i -lt 120; $i++) { if (-not (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 250 }",
+                "Start-Sleep -Milliseconds 500",
+                "for ($i = 0; $i -lt 80; $i++) {",
+                "    try {",
+                "        Copy-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop",
+                "        Start-Sleep -Milliseconds 200",
+                "        Start-Process -FilePath $Target -WorkingDirectory (Split-Path -LiteralPath $Target)",
+                "        Remove-Item -LiteralPath $Source -Force -ErrorAction SilentlyContinue",
+                "        exit 0",
+                "    } catch { Start-Sleep -Milliseconds 250 }",
+                "}",
+                "exit 1"
+            });
+            File.WriteAllText(scriptPath, helperScript, new UTF8Encoding(false));
+            if (!TrySaveState(out string? saveError))
+                throw new InvalidOperationException(L("не удалось сохранить настройки перед обновлением: ", "could not save settings before updating: ") + saveError);
+
+            string powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+            if (!File.Exists(powershell)) powershell = "powershell.exe";
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = powershell,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+            startInfo.ArgumentList.Add("-NoProfile");
+            startInfo.ArgumentList.Add("-ExecutionPolicy");
+            startInfo.ArgumentList.Add("Bypass");
+            startInfo.ArgumentList.Add("-File");
+            startInfo.ArgumentList.Add(scriptPath);
+            startInfo.ArgumentList.Add("-ProcessId");
+            startInfo.ArgumentList.Add(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+            startInfo.ArgumentList.Add("-Source");
+            startInfo.ArgumentList.Add(tempExe);
+            startInfo.ArgumentList.Add("-Target");
+            startInfo.ArgumentList.Add(targetExe);
+            Process? helper = Process.Start(startInfo);
+            if (helper == null) throw new InvalidOperationException(L("не удалось запустить помощник обновления.", "could not start the update helper."));
+            _updateState = UpdateCheckState.ReadyToRestart;
+            _updateErrorMessage = null;
+            ApplyUpdateView();
+            exitingForUpdate = true;
+            BeginExit();
+        }
+        catch (Exception ex)
+        {
+            _updateState = UpdateCheckState.DownloadError;
+            _updateErrorMessage = ex.Message;
+            try { if (File.Exists(tempDownload)) File.Delete(tempDownload); } catch { }
+            try { if (File.Exists(tempExe)) File.Delete(tempExe); } catch { }
+        }
+        finally
+        {
+            if (!exitingForUpdate)
+            {
+                _updateBusy = false;
+                ApplyUpdateView();
             }
         }
     }
 
     private void OpenUpdateRelease()
     {
-        string url = _updateActionUrl ?? ReleasesPageUrl;
+        string url = _latestReleaseUrl ?? ReleasesPageUrl;
         if (!IsAllowedReleaseUrl(url))
         {
-            SetUpdateStatus(L("Ссылка на релиз недоступна.", "The release link is unavailable."), Theme.Danger);
+            _updateState = UpdateCheckState.DownloadError;
+            _updateErrorMessage = L("ссылка на релиз недоступна.", "the release link is unavailable.");
+            ApplyUpdateView();
             return;
         }
         try
@@ -4099,7 +4514,9 @@ internal sealed class MainWindow : Window
         }
         catch (Exception ex)
         {
-            SetUpdateStatus(L("Не удалось открыть ссылку: ", "Could not open the link: ") + ex.Message, Theme.Danger);
+            _updateState = UpdateCheckState.DownloadError;
+            _updateErrorMessage = L("не удалось открыть ссылку: ", "could not open the link: ") + ex.Message;
+            ApplyUpdateView();
         }
     }
 
