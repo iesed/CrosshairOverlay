@@ -289,11 +289,15 @@ internal sealed class AppConfig
     public HotkeyDef ExitHotkey { get; set; } = new();
     public string ActiveProfile { get; set; } = "Default";
     public bool OverlayEnabled { get; set; } = true;
+    public string LastSeenVersion { get; set; } = "";
+    public string SkippedUpdateVersion { get; set; } = "";
 
     public void Normalize()
     {
         if (Language != "en" && Language != "ru") Language = "ru";
         MonitorDevice = (MonitorDevice ?? "").Trim();
+        LastSeenVersion = (LastSeenVersion ?? "").Trim();
+        SkippedUpdateVersion = (SkippedUpdateVersion ?? "").Trim();
         if (string.IsNullOrWhiteSpace(ActiveProfile)) ActiveProfile = "Default";
         if (!UseNativeResolution)
         {
@@ -2206,6 +2210,200 @@ internal sealed class DialogWindow : Window
     }
 }
 
+internal enum UpdatePromptChoice
+{
+    Skip,
+    AutoUpdate,
+    Manual
+}
+
+internal sealed class UpdatePromptWindow : Window
+{
+    public UpdatePromptChoice Choice { get; private set; } = UpdatePromptChoice.Skip;
+
+    public UpdatePromptWindow(string title, string transition, string subtitle, string autoText, string manualText, string skipText)
+    {
+        Title = title;
+        Width = 560;
+        SizeToContent = SizeToContent.Height;
+        WindowStyle = WindowStyle.None;
+        ResizeMode = ResizeMode.NoResize;
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        Topmost = true;
+        ShowInTaskbar = false;
+        Background = Theme.Panel;
+        Foreground = Theme.Text;
+        FontFamily = Theme.Font;
+        UseLayoutRounding = true;
+        SnapsToDevicePixels = true;
+
+        var root = new Border
+        {
+            Background = Theme.Panel,
+            BorderBrush = Theme.Line,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(22, 18, 22, 18)
+        };
+        var grid = new Grid();
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var header = new Grid();
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var titleHost = new Border { Background = Brushes.Transparent, HorizontalAlignment = HorizontalAlignment.Left, Child = Ui.Text(title, 18, Theme.Text, FontWeights.SemiBold) };
+        titleHost.MouseLeftButtonDown += (_, e) => { if (e.ButtonState == MouseButtonState.Pressed) { try { DragMove(); } catch { } } };
+        header.Children.Add(titleHost);
+        var close = new Button { Content = "✕", Style = Theme.Style("IconButton") };
+        close.Click += (_, _) => { Choice = UpdatePromptChoice.Skip; try { DialogResult = false; } catch { Close(); } };
+        Grid.SetColumn(close, 1);
+        header.Children.Add(close);
+        grid.Children.Add(header);
+
+        var transitionText = Ui.Text(transition, 23, Theme.Text, FontWeights.SemiBold, true);
+        transitionText.Margin = new Thickness(0, 14, 0, 6);
+        Grid.SetRow(transitionText, 1);
+        grid.Children.Add(transitionText);
+
+        var sub = Ui.Text(subtitle, 13.5, Theme.Muted, null, true);
+        sub.Margin = new Thickness(0, 0, 0, 18);
+        sub.LineHeight = 20;
+        Grid.SetRow(sub, 2);
+        grid.Children.Add(sub);
+
+        var buttons = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, -8, -8) };
+        var auto = Ui.Button(autoText, "PrimaryButton");
+        auto.MinWidth = 140;
+        auto.IsDefault = true;
+        auto.Margin = new Thickness(0, 0, 8, 8);
+        auto.Click += (_, _) => Choose(UpdatePromptChoice.AutoUpdate);
+        var manual = Ui.Button(manualText, "SecondaryButton");
+        manual.MinWidth = 150;
+        manual.Margin = new Thickness(0, 0, 8, 8);
+        manual.Click += (_, _) => Choose(UpdatePromptChoice.Manual);
+        var skip = Ui.Button(skipText, "GhostButton");
+        skip.MinWidth = 92;
+        skip.IsCancel = true;
+        skip.Margin = new Thickness(0, 0, 8, 8);
+        skip.Click += (_, _) => Choose(UpdatePromptChoice.Skip);
+        buttons.Children.Add(auto);
+        buttons.Children.Add(manual);
+        buttons.Children.Add(skip);
+        Grid.SetRow(buttons, 3);
+        grid.Children.Add(buttons);
+
+        root.Child = grid;
+        Content = root;
+    }
+
+    private void Choose(UpdatePromptChoice choice)
+    {
+        Choice = choice;
+        try { DialogResult = true; } catch { Close(); }
+    }
+
+    public static UpdatePromptChoice Show(Window? owner, string title, string transition, string subtitle,
+        string autoText, string manualText, string skipText)
+    {
+        var window = new UpdatePromptWindow(title, transition, subtitle, autoText, manualText, skipText);
+        if (owner != null && owner.IsVisible && owner.IsLoaded && owner.WindowState != WindowState.Minimized)
+        {
+            window.Owner = owner;
+            window.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        }
+        window.ShowDialog();
+        return window.Choice;
+    }
+}
+
+internal sealed class WhatsNewWindow : Window
+{
+    public WhatsNewWindow(string title, IReadOnlyList<string> items, string okText)
+    {
+        Title = title;
+        Width = 580;
+        SizeToContent = SizeToContent.Height;
+        WindowStyle = WindowStyle.None;
+        ResizeMode = ResizeMode.NoResize;
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        Topmost = true;
+        ShowInTaskbar = false;
+        Background = Theme.Panel;
+        Foreground = Theme.Text;
+        FontFamily = Theme.Font;
+        UseLayoutRounding = true;
+        SnapsToDevicePixels = true;
+
+        var root = new Border
+        {
+            Background = Theme.Panel,
+            BorderBrush = Theme.Line,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(24, 20, 24, 20)
+        };
+        var grid = new Grid();
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var header = new Grid();
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var titleHost = new Border { Background = Brushes.Transparent, HorizontalAlignment = HorizontalAlignment.Left, Child = Ui.Text(title, 20, Theme.Text, FontWeights.SemiBold, true) };
+        titleHost.MouseLeftButtonDown += (_, e) => { if (e.ButtonState == MouseButtonState.Pressed) { try { DragMove(); } catch { } } };
+        header.Children.Add(titleHost);
+        var close = new Button { Content = "✕", Style = Theme.Style("IconButton") };
+        close.Click += (_, _) => { try { DialogResult = false; } catch { Close(); } };
+        Grid.SetColumn(close, 1);
+        header.Children.Add(close);
+        grid.Children.Add(header);
+
+        var list = new StackPanel { Margin = new Thickness(0, 16, 0, 22) };
+        foreach (string item in items)
+        {
+            var row = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var bullet = Ui.Text("•", 16, Theme.Accent, FontWeights.SemiBold);
+            bullet.Margin = new Thickness(0, -1, 10, 0);
+            bullet.VerticalAlignment = VerticalAlignment.Top;
+            row.Children.Add(bullet);
+            var text = Ui.Text(item, 14, Theme.Hex("#D6DDE9"), null, true);
+            text.LineHeight = 21;
+            Grid.SetColumn(text, 1);
+            row.Children.Add(text);
+            list.Children.Add(row);
+        }
+        Grid.SetRow(list, 1);
+        grid.Children.Add(list);
+
+        var ok = Ui.Button(okText, "PrimaryButton");
+        ok.MinWidth = 110;
+        ok.HorizontalAlignment = HorizontalAlignment.Right;
+        ok.IsDefault = true;
+        ok.IsCancel = true;
+        ok.Click += (_, _) => { try { DialogResult = true; } catch { Close(); } };
+        Grid.SetRow(ok, 2);
+        grid.Children.Add(ok);
+
+        root.Child = grid;
+        Content = root;
+    }
+
+    public static void Show(Window? owner, string title, IReadOnlyList<string> items, string okText)
+    {
+        var window = new WhatsNewWindow(title, items, okText);
+        if (owner != null && owner.IsVisible && owner.IsLoaded && owner.WindowState != WindowState.Minimized)
+        {
+            window.Owner = owner;
+            window.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        }
+        window.ShowDialog();
+    }
+}
+
 internal static class Dialogs
 {
     private static void AttachOwner(Window dialog, Window? owner)
@@ -2630,7 +2828,7 @@ internal sealed class MainWindow : Window
     private const string GitHubRepo = "CrosshairOverlay";
     private const string LatestReleaseApiUrl = "https://api.github.com/repos/iesed/CrosshairOverlay/releases/latest";
     private const string ReleasesPageUrl = "https://github.com/iesed/CrosshairOverlay/releases/latest";
-    private static readonly Version CurrentAppVersion = NormalizeVersion(Assembly.GetExecutingAssembly().GetName().Version ?? new Version(1, 5, 0));
+    private static readonly Version CurrentAppVersion = NormalizeVersion(Assembly.GetExecutingAssembly().GetName().Version ?? new Version(1, 5, 1));
     private static readonly string CurrentAppVersionText = $"{CurrentAppVersion.Major}.{CurrentAppVersion.Minor}.{CurrentAppVersion.Build}";
     private static readonly HttpClient UpdateHttpClient = CreateUpdateHttpClient();
 
@@ -2798,8 +2996,43 @@ internal sealed class MainWindow : Window
     {
         ApplyOverlayVisibility();
         RefreshLayout();
-        Dispatcher.BeginInvoke(new Action(ShowStartupNotices), DispatcherPriority.ApplicationIdle);
-        _ = CheckForUpdatesAsync();
+        Dispatcher.BeginInvoke(new Action(ShowStartupFlow), DispatcherPriority.ApplicationIdle);
+    }
+
+    private void ShowStartupFlow()
+    {
+        if (_exiting) return;
+        ShowStartupNotices();
+        if (!string.Equals(_settings.LastSeenVersion, CurrentAppVersionText, StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                WhatsNewWindow.Show(this,
+                    string.Format(L("Что нового в версии {0}", "What's new in version {0}"), CurrentAppVersionText),
+                    GetWhatsNewItems(), L("Понятно", "Got it"));
+            }
+            finally
+            {
+                _settings.LastSeenVersion = CurrentAppVersionText;
+                QueueSave();
+            }
+        }
+        _ = CheckForUpdatesAsync(true);
+    }
+
+    private string[] GetWhatsNewItems()
+    {
+        if (CurrentAppVersionText == "1.5.1")
+        {
+            return new[]
+            {
+                L("Добавлено окно-уведомление при запуске приложения, информирующее о новой версии.",
+                  "Added a startup notification window that tells you about a new version."),
+                L("Добавлено окно-уведомление о нововведениях текущей версии приложения при первом запуске.",
+                  "Added a “What's new” window shown on the first launch after an update.")
+            };
+        }
+        return new[] { L("Улучшения и исправления.", "Improvements and fixes.") };
     }
 
     private IntPtr MainWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -3020,7 +3253,7 @@ internal sealed class MainWindow : Window
 
         var brandText = Ui.VStack(1,
             Ui.Text("Crosshair Overlay", 15.5, Theme.Text, FontWeights.SemiBold),
-            Ui.Text("v1.5 · Windows", 11, Theme.Dim));
+            Ui.Text("v1.5.1 · Windows", 11, Theme.Dim));
         var brand = Ui.HStack(10, logo, brandText);
 
         _navCrosshair = new RadioButton
@@ -4233,7 +4466,7 @@ internal sealed class MainWindow : Window
         _updateCheckButton = Ui.Button(L("Проверить обновления", "Check for updates"), "SecondaryButton");
         _updateCheckButton.Margin = new Thickness(0, 12, 10, 0);
         _updateCheckButton.Click += async (_, _) => await CheckForUpdatesAsync();
-        _updateInstallButton = Ui.Button(L("Обновить", "Update now"), "PrimaryButton");
+        _updateInstallButton = Ui.Button(L("Автообновление", "Auto-update"), "PrimaryButton");
         _updateInstallButton.Margin = new Thickness(0, 12, 10, 0);
         _updateInstallButton.Visibility = Visibility.Collapsed;
         _updateInstallButton.Click += async (_, _) => await BeginAutoUpdateAsync();
@@ -4272,7 +4505,7 @@ internal sealed class MainWindow : Window
             {
                 UpdateCheckState.Downloading => L("Скачивание…", "Downloading…"),
                 UpdateCheckState.Verifying => L("Проверка файла…", "Verifying…"),
-                _ => L("Обновить", "Update now")
+                _ => L("Автообновление", "Auto-update")
             };
         }
         if (_updateActionButton != null)
@@ -4335,7 +4568,7 @@ internal sealed class MainWindow : Window
         _updateStatus.Foreground = color;
     }
 
-    private async Task CheckForUpdatesAsync()
+    private async Task CheckForUpdatesAsync(bool showPrompt = false)
     {
         if (_updateBusy) return;
         _updateBusy = true;
@@ -4414,6 +4647,32 @@ internal sealed class MainWindow : Window
         {
             _updateBusy = false;
             ApplyUpdateView();
+        }
+        if (showPrompt && _updateState == UpdateCheckState.Available && !string.IsNullOrEmpty(_latestVersionText) &&
+            !string.Equals(_settings.SkippedUpdateVersion, _latestVersionText, StringComparison.OrdinalIgnoreCase))
+        {
+            var choice = UpdatePromptWindow.Show(this,
+                L("Доступно обновление", "Update available"),
+                string.Format(L("Обновление: {0} → {1}", "Update: {0} → {1}"), CurrentAppVersionText, _latestVersionText),
+                L("Вышла новая версия. Установить автоматически или скачать вручную?",
+                  "A new version is out. Install it automatically or download it manually?"),
+                L("Автообновление", "Auto-update"),
+                L("Обновить вручную", "Update manually"),
+                L("Пропустить", "Skip"));
+            if (choice == UpdatePromptChoice.AutoUpdate)
+            {
+                SwitchPage("app");
+                _ = BeginAutoUpdateAsync();
+            }
+            else if (choice == UpdatePromptChoice.Manual)
+            {
+                OpenUpdateRelease();
+            }
+            else
+            {
+                _settings.SkippedUpdateVersion = _latestVersionText ?? "";
+                QueueSave();
+            }
         }
     }
 

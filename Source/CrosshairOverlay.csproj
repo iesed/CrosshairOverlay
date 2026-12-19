@@ -7,9 +7,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>CrosshairOverlay</AssemblyName>
     <RootNamespace>CrosshairOverlay</RootNamespace>
-    <Version>1.5.0</Version>
-    <FileVersion>1.5.0.0</FileVersion>
-    <AssemblyVersion>1.5.0.0</AssemblyVersion>
+    <Version>1.5.1</Version>
+    <FileVersion>1.5.1.0</FileVersion>
+    <AssemblyVersion>1.5.1.0</AssemblyVersion>
     <Authors>Crosshair Overlay</Authors>
     <Product>Crosshair Overlay</Product>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
