@@ -246,7 +246,8 @@ internal enum CrosshairShape
 {
     Cross,
     TShape,
-    DotCross
+    DotCross,
+    DotOnly
 }
 
 internal enum OutlineMode
@@ -336,7 +337,9 @@ internal sealed class ProfileData
             Shape = CrosshairShape.Cross;
             DotEnabled = true;
         }
-        if (Shape != CrosshairShape.Cross && Shape != CrosshairShape.TShape) Shape = CrosshairShape.Cross;
+        if (Shape == CrosshairShape.DotOnly) DotEnabled = true;
+        if (Shape != CrosshairShape.Cross && Shape != CrosshairShape.TShape && Shape != CrosshairShape.DotOnly)
+            Shape = CrosshairShape.Cross;
         if (!Enum.IsDefined(typeof(OutlineMode), Outline)) Outline = OutlineMode.Half;
         Color = ColorUtil.NormalizeHex(Color, "#FFFF4D4D");
         OutlineColor = ColorUtil.NormalizeHex(OutlineColor, "#FF000000");
@@ -1091,6 +1094,7 @@ internal sealed class ValueSlider : FrameworkElement
     {
         base.OnRender(dc);
         double w = ActualWidth, h = ActualHeight;
+        if (w > 0 && h > 0) dc.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, w, h));
         if (w <= 2 * Pad) return;
         double y = h / 2;
         double x = Pad + (w - 2 * Pad) * Math.Clamp(Fraction, 0, 1);
@@ -1116,6 +1120,7 @@ internal sealed class ValueSlider : FrameworkElement
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
+        if (!IsEnabled) return;
         Focus();
         CaptureMouse();
         SetFromX(e.GetPosition(this).X);
@@ -1143,6 +1148,7 @@ internal sealed class ValueSlider : FrameworkElement
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
+        if (!IsEnabled) return;
         double step = Integer ? 1 : (Maximum - Minimum) / 100.0;
         if (e.Key == Key.Left || e.Key == Key.Down) { Value -= step; e.Handled = true; }
         else if (e.Key == Key.Right || e.Key == Key.Up) { Value += step; e.Handled = true; }
@@ -1189,7 +1195,8 @@ internal sealed class CrosshairElement : FrameworkElement
         double length = Math.Clamp(p.Length, 1, 100);
         double halfGap = Math.Clamp(p.Gap, 0, 50) / 2.0;
         double outline = p.Outline == OutlineMode.None ? 0 : Math.Max(1.0, t / 2.0);
-        double dotRadius = p.DotEnabled ? Math.Clamp(p.DotThickness, 1, 20) / 2.0 : 0;
+        double dotRadius = (p.DotEnabled || p.Shape == CrosshairShape.DotOnly) ? Math.Clamp(p.DotThickness, 1, 20) / 2.0 : 0;
+        if (p.Shape == CrosshairShape.DotOnly) return dotRadius + outline;
         double bound = Math.Max(halfGap + length, Math.Max(t / 2.0, dotRadius));
         return bound + outline;
     }
@@ -1236,7 +1243,7 @@ internal sealed class CrosshairElement : FrameworkElement
         double length = Math.Clamp(p.Length, 1, 100) * scale;
         double halfGap = Math.Clamp(p.Gap, 0, 50) * scale / 2.0;
         double outline = (p.Outline == OutlineMode.None ? 0 : Math.Max(1.0, baseThickness / 2.0)) * scale;
-        double dotDiameter = p.DotEnabled ? Math.Clamp(p.DotThickness, 1, 20) * scale : 0;
+        double dotDiameter = (p.DotEnabled || p.Shape == CrosshairShape.DotOnly) ? Math.Clamp(p.DotThickness, 1, 20) * scale : 0;
         double dotRadius = dotDiameter / 2.0;
         if (pixelAligned)
         {
@@ -1246,19 +1253,20 @@ internal sealed class CrosshairElement : FrameworkElement
         double dotCx = pixelAligned && dotRadius > 0 ? SnapCenter(cx, dotDiameter) : cx;
         double dotCy = pixelAligned && dotRadius > 0 ? SnapCenter(cy, dotDiameter) : cy;
 
-        var rects = new List<Rect>
+        var rects = new List<Rect>();
+        if (p.Shape != CrosshairShape.DotOnly)
         {
-            new(cx - halfGap - length, cy - t / 2.0, length, t),
-            new(cx + halfGap, cy - t / 2.0, length, t)
-        };
-        if (p.Shape == CrosshairShape.TShape)
-        {
-            rects.Add(new Rect(cx - t / 2.0, cy + halfGap, t, length));
-        }
-        else
-        {
-            rects.Add(new Rect(cx - t / 2.0, cy - halfGap - length, t, length));
-            rects.Add(new Rect(cx - t / 2.0, cy + halfGap, t, length));
+            rects.Add(new Rect(cx - halfGap - length, cy - t / 2.0, length, t));
+            rects.Add(new Rect(cx + halfGap, cy - t / 2.0, length, t));
+            if (p.Shape == CrosshairShape.TShape)
+            {
+                rects.Add(new Rect(cx - t / 2.0, cy + halfGap, t, length));
+            }
+            else
+            {
+                rects.Add(new Rect(cx - t / 2.0, cy - halfGap - length, t, length));
+                rects.Add(new Rect(cx - t / 2.0, cy + halfGap, t, length));
+            }
         }
 
         var color = ColorUtil.Parse(p.Color, Colors.Red);
@@ -2622,7 +2630,7 @@ internal sealed class MainWindow : Window
     private const string GitHubRepo = "CrosshairOverlay";
     private const string LatestReleaseApiUrl = "https://api.github.com/repos/iesed/CrosshairOverlay/releases/latest";
     private const string ReleasesPageUrl = "https://github.com/iesed/CrosshairOverlay/releases/latest";
-    private static readonly Version CurrentAppVersion = NormalizeVersion(Assembly.GetExecutingAssembly().GetName().Version ?? new Version(1, 4, 0));
+    private static readonly Version CurrentAppVersion = NormalizeVersion(Assembly.GetExecutingAssembly().GetName().Version ?? new Version(1, 5, 0));
     private static readonly string CurrentAppVersionText = $"{CurrentAppVersion.Major}.{CurrentAppVersion.Minor}.{CurrentAppVersion.Build}";
     private static readonly HttpClient UpdateHttpClient = CreateUpdateHttpClient();
 
@@ -2667,6 +2675,8 @@ internal sealed class MainWindow : Window
     private CheckBox? _overlaySwitch;
     private ValueSlider? _thicknessSlider;
     private ValueSlider? _lengthSlider;
+    private ValueSlider? _gapSlider;
+    private Border? _sizeCard;
     private CheckBox? _dotSwitch;
     private FrameworkElement? _dotThicknessRow;
     private Border? _colorWell;
@@ -2866,6 +2876,10 @@ internal sealed class MainWindow : Window
             _updateStatus = null;
             _dotSwitch = null;
             _dotThicknessRow = null;
+            _thicknessSlider = null;
+            _lengthSlider = null;
+            _gapSlider = null;
+            _sizeCard = null;
             _pages.Clear();
 
             var root = new Grid();
@@ -3006,7 +3020,7 @@ internal sealed class MainWindow : Window
 
         var brandText = Ui.VStack(1,
             Ui.Text("Crosshair Overlay", 15.5, Theme.Text, FontWeights.SemiBold),
-            Ui.Text("v1.4 · Windows", 11, Theme.Dim));
+            Ui.Text("v1.5 · Windows", 11, Theme.Dim));
         var brand = Ui.HStack(10, logo, brandText);
 
         _navCrosshair = new RadioButton
@@ -3121,12 +3135,13 @@ internal sealed class MainWindow : Window
         columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.38, GridUnitType.Star) });
         columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
         columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        var left = Ui.VStack(16, BuildShapeCard(), BuildDotCard(), BuildOutlineCard(), BuildSizeCard(), BuildColorsCard());
+        var left = Ui.VStack(16, BuildShapeCard(), BuildOutlineCard(), BuildDotCard(), BuildSizeCard(), BuildColorsCard());
         var right = Ui.VStack(16, BuildProfilesCard(), BuildHotkeyNoteCard());
         columns.Children.Add(left);
         Grid.SetColumn(right, 2);
         columns.Children.Add(right);
         root.Children.Add(columns);
+        ApplyShapeUiState();
         return root;
     }
 
@@ -3136,6 +3151,7 @@ internal sealed class MainWindow : Window
         {
             CrosshairShape.Cross => L("Крест из 4 линий", "4-line cross"),
             CrosshairShape.TShape => L("T-образный", "T-shaped"),
+            CrosshairShape.DotOnly => L("Только точка", "Dot only"),
             _ => shape.ToString()
         };
     }
@@ -3154,7 +3170,7 @@ internal sealed class MainWindow : Window
     private Border BuildShapeCard()
     {
         var wrap = new WrapPanel { Margin = new Thickness(0, 10, 0, -8) };
-        foreach (CrosshairShape shape in new[] { CrosshairShape.Cross, CrosshairShape.TShape })
+        foreach (CrosshairShape shape in new[] { CrosshairShape.Cross, CrosshairShape.TShape, CrosshairShape.DotOnly })
         {
             var local = shape;
             var rb = new RadioButton
@@ -3166,20 +3182,24 @@ internal sealed class MainWindow : Window
             {
                 if (_buildingUi || _active.Shape == local) return;
                 _active.Shape = local;
+                if (local == CrosshairShape.DotOnly) _active.DotEnabled = true;
+                ApplyShapeUiState();
                 UpdateCrosshairViews();
                 QueueSave();
             };
             wrap.Children.Add(rb);
         }
-        var hint = Ui.Text(L("Т-образный: перекладина сверху, ножка вниз.", "T-shaped: bar on top, stem down."), 11.5, Theme.Dim, null, true);
-        hint.Margin = new Thickness(0, 4, 0, 0);
-        hint.LineHeight = 17;
-        return Ui.Card(Ui.VStack(0, CardTitle(L("Форма прицела", "Crosshair shape")), wrap, hint));
+        return Ui.Card(Ui.VStack(0, CardTitle(L("Форма прицела", "Crosshair shape")), wrap));
     }
 
     private Border BuildDotCard()
     {
-        _dotSwitch = new CheckBox { Style = Theme.Style("Switch"), IsChecked = _active.DotEnabled };
+        _dotSwitch = new CheckBox
+        {
+            Style = Theme.Style("Switch"),
+            IsChecked = _active.DotEnabled || _active.Shape == CrosshairShape.DotOnly,
+            IsEnabled = _active.Shape != CrosshairShape.DotOnly
+        };
         _dotSwitch.Checked += (_, _) => OnDotToggleChanged();
         _dotSwitch.Unchecked += (_, _) => OnDotToggleChanged();
         var toggleRow = new Grid { Margin = new Thickness(0, 10, 0, 0) };
@@ -3200,7 +3220,7 @@ internal sealed class MainWindow : Window
             UpdateCrosshairViews();
             QueueSave();
         }, out _);
-        row.Visibility = _active.DotEnabled ? Visibility.Visible : Visibility.Collapsed;
+        row.Visibility = _active.DotEnabled || _active.Shape == CrosshairShape.DotOnly ? Visibility.Visible : Visibility.Collapsed;
         _dotThicknessRow = row;
         return Ui.Card(Ui.VStack(0, CardTitle(L("Точка в центре", "Center dot")), toggleRow, row));
     }
@@ -3208,12 +3228,35 @@ internal sealed class MainWindow : Window
     private void OnDotToggleChanged()
     {
         if (_buildingUi || _dotSwitch == null) return;
+        if (_active.Shape == CrosshairShape.DotOnly) return;
         bool enabled = _dotSwitch.IsChecked == true;
         if (_active.DotEnabled == enabled) return;
         _active.DotEnabled = enabled;
         if (_dotThicknessRow != null) _dotThicknessRow.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
         UpdateCrosshairViews();
         QueueSave();
+    }
+
+    private void ApplyShapeUiState()
+    {
+        bool dotOnly = _active.Shape == CrosshairShape.DotOnly;
+        if (dotOnly) _active.DotEnabled = true;
+        if (_dotSwitch != null)
+        {
+            bool previous = _buildingUi;
+            _buildingUi = true;
+            try
+            {
+                _dotSwitch.IsChecked = _active.DotEnabled;
+                _dotSwitch.IsEnabled = !dotOnly;
+            }
+            finally { _buildingUi = previous; }
+        }
+        if (_dotThicknessRow != null) _dotThicknessRow.Visibility = _active.DotEnabled ? Visibility.Visible : Visibility.Collapsed;
+        if (_thicknessSlider != null) _thicknessSlider.IsEnabled = !dotOnly;
+        if (_lengthSlider != null) _lengthSlider.IsEnabled = !dotOnly;
+        if (_gapSlider != null) _gapSlider.IsEnabled = !dotOnly;
+        if (_sizeCard != null) _sizeCard.Opacity = dotOnly ? 0.42 : 1.0;
     }
 
     private Border BuildOutlineCard()
@@ -3297,9 +3340,11 @@ internal sealed class MainWindow : Window
             _active.Gap = v;
             UpdateCrosshairViews();
             QueueSave();
-        }, out _);
+        }, out var gap);
+        _gapSlider = gap;
         gRow.Margin = new Thickness(0, 8, 0, 0);
-        return Ui.Card(Ui.VStack(0, CardTitle(L("Размеры", "Size")), tRow, lRow, gRow));
+        _sizeCard = Ui.Card(Ui.VStack(0, CardTitle(L("Размеры", "Size")), tRow, lRow, gRow));
+        return _sizeCard;
     }
 
     private Border BuildColorsCard()
@@ -3729,8 +3774,6 @@ internal sealed class MainWindow : Window
 
     private Border BuildLanguageCard()
     {
-        var sub = Ui.Text(L("Применяется сразу и сохраняется в settings.json.", "Applied immediately and saved to settings.json."), 12.5, Theme.Muted, null, true);
-        sub.Margin = new Thickness(0, 4, 0, 0);
         var row = new WrapPanel { Margin = new Thickness(0, 12, 0, -8) };
         var ru = new RadioButton
         {
@@ -3746,7 +3789,7 @@ internal sealed class MainWindow : Window
         en.Checked += (_, _) => { if (!_buildingUi) ChangeLanguage("en"); };
         row.Children.Add(ru);
         row.Children.Add(en);
-        return Ui.Card(Ui.VStack(0, CardTitle(L("Язык интерфейса", "Interface language")), sub, row));
+        return Ui.Card(Ui.VStack(0, CardTitle(L("Язык интерфейса", "Interface language")), row));
     }
 
     private void ChangeLanguage(string language)
@@ -4040,15 +4083,20 @@ internal sealed class MainWindow : Window
             "The shortcut will point to this exe and use the crosshair icon. Administrator rights are not required."), 12.5, Theme.Muted, null, true);
         desc.Margin = new Thickness(0, 4, 0, 0);
         desc.LineHeight = 18;
-        var button = Ui.Button(L("Создать ярлык на рабочем столе", "Create desktop shortcut"), "SecondaryButton");
-        button.HorizontalAlignment = HorizontalAlignment.Left;
-        button.Margin = new Thickness(0, 12, 0, 0);
-        button.Click += (_, _) => CreateShortcutFromUi();
+        var createButton = Ui.Button(L("Создать ярлык на рабочем столе", "Create desktop shortcut"), "SecondaryButton");
+        createButton.Click += (_, _) => CreateShortcutFromUi();
+        var deleteButton = Ui.Button(L("Удалить ярлык с рабочего стола", "Delete desktop shortcut"), "SecondaryButton");
+        deleteButton.Click += (_, _) => DeleteShortcutFromUi();
+        var buttonRow = new WrapPanel { Margin = new Thickness(0, 12, -10, -8) };
+        createButton.Margin = new Thickness(0, 0, 10, 8);
+        deleteButton.Margin = new Thickness(0, 0, 10, 8);
+        buttonRow.Children.Add(createButton);
+        buttonRow.Children.Add(deleteButton);
         _shortcutStatus = Ui.Text("", 12.5, Theme.Success, null, true);
         _shortcutStatus.Margin = new Thickness(0, 10, 0, 0);
         _shortcutStatus.LineHeight = 18;
         _shortcutStatus.Visibility = Visibility.Collapsed;
-        return Ui.Card(Ui.VStack(0, CardTitle(L("Ярлык на рабочем столе", "Desktop shortcut")), desc, button, _shortcutStatus));
+        return Ui.Card(Ui.VStack(0, CardTitle(L("Ярлык на рабочем столе", "Desktop shortcut")), desc, buttonRow, _shortcutStatus));
     }
 
     private void CreateShortcutFromUi()
@@ -4064,6 +4112,33 @@ internal sealed class MainWindow : Window
         {
             _shortcutStatus.Text = L("Не удалось создать ярлык: ", "Could not create the shortcut: ") + error;
             _shortcutStatus.Foreground = Theme.Danger;
+        }
+        _shortcutStatus.Visibility = Visibility.Visible;
+    }
+
+    private void DeleteShortcutFromUi()
+    {
+        if (_shortcutStatus == null) return;
+        string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        string shortcutPath = Path.Combine(desktop, "Crosshair Overlay.lnk");
+        if (string.IsNullOrWhiteSpace(desktop) || !File.Exists(shortcutPath))
+        {
+            _shortcutStatus.Text = L("Ярлык на рабочем столе не найден.", "No desktop shortcut was found.");
+            _shortcutStatus.Foreground = Theme.Muted;
+        }
+        else
+        {
+            try
+            {
+                File.Delete(shortcutPath);
+                _shortcutStatus.Text = L("Ярлык удалён с рабочего стола.", "Desktop shortcut deleted.");
+                _shortcutStatus.Foreground = Theme.Success;
+            }
+            catch (Exception ex)
+            {
+                _shortcutStatus.Text = L("Не удалось удалить ярлык: ", "Could not delete the shortcut: ") + ex.Message;
+                _shortcutStatus.Foreground = Theme.Danger;
+            }
         }
         _shortcutStatus.Visibility = Visibility.Visible;
     }
